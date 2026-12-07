@@ -1,3 +1,849 @@
+package com.jarvis.assistant
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Base64
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+// ============================================================================
+// 1. DOMAIN MODELS & BILINGUAL LANGUAGE DETECTION LAYER
+// ============================================================================
+
+enum class JarvisLanguage(val code: String, val label: String) {
+    AUTO("auto", "Auto (دری / EN)"),
+    DARI("fa-AF", "دری (Dari)"),
+    ENGLISH("en-US", "English")
+}
+
+data class ChatMessage(
+    val id: String = UUID.randomUUID().toString(),
+    val text: String,
+    val isUser: Boolean,
+    val language: JarvisLanguage,
+    val isError: Boolean = false,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+data class JarvisUiState(
+    val messages: List<ChatMessage> = emptyList(),
+    val memories: List<String> = emptyList(),
+    val pendingMemorySuggestion: String? = null,
+    val selectedLanguage: JarvisLanguage = JarvisLanguage.AUTO,
+    val isListening: Boolean = false,
+    val isWakeWordActive: Boolean = false,
+    val isSpeaking: Boolean = false,
+    val isThinking: Boolean = false,
+    val audioRmsDb: Float = 0f,
+    val partialSpeechText: String = "",
+    val speechErrorBanner: String? = null,
+    val backendUrl: String = "",
+    val apiAuthToken: String = "",
+    val voiceEnabled: Boolean = true,
+    val useNeuralCloudTts: Boolean = true,
+    val voiceSpeed: Float = 1.0f,
+    val showMemoryDialog: Boolean = false,
+    val showSettingsDialog: Boolean = false,
+    val statusText: String = "SYSTEM ONLINE"
+)
+
+object LanguageDetector {
+    fun detect(text: String): JarvisLanguage {
+        val persianChars = text.count { it in '\u0600'..'\u06FF' || it in '\u0750'..'\u077F' }
+        val totalLetters = text.count { it.isLetter() }
+        if (totalLetters == 0) return JarvisLanguage.ENGLISH
+        return if (persianChars.toFloat() / totalLetters >= 0.25f) {
+            JarvisLanguage.DARI
+        } else {
+            JarvisLanguage.ENGLISH
+        }
+    }
+}
+
+// ============================================================================
+// 2. PERSISTENT MEMORY & CONVERSATION HISTORY REPOSITORY
+// ============================================================================
+
+class JarvisStorageRepository(context: Context) {
+    private val prefs = context.getSharedPreferences("jarvis_core_storage_v2", Context.MODE_PRIVATE)
+
+    fun loadMemories(): List<String> {
+        val arr = JSONArray(prefs.getString("memories_list", "[]") ?: "[]")
+        return List(arr.length()) { i -> arr.getString(i) }
+    }
+
+    fun saveMemory(fact: String) {
+        val clean = fact.trim()
+        if (clean.isBlank()) return
+        val current = loadMemories().toMutableList()
+        if (!current.contains(clean)) {
+            current.add(0, clean)
+            val arr = JSONArray().apply { current.forEach { put(it) } }
+            prefs.edit().putString("memories_list", arr.toString()).apply()
+        }
+    }
+
+    fun deleteMemory(fact: String) {
+        val current = loadMemories().toMutableList().apply { remove(fact) }
+        val arr = JSONArray().apply { current.forEach { put(it) } }
+        prefs.edit().putString("memories_list", arr.toString()).apply()
+    }
+
+    fun loadConversationHistory(): List<ChatMessage> {
+        val raw = prefs.getString("chat_history", "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                val obj = arr.getJSONObject(i)
+                ChatMessage(
+                    id = obj.optString("id", UUID.randomUUID().toString()),
+                    text = obj.getString("text"),
+                    isUser = obj.getBoolean("isUser"),
+                    language = JarvisLanguage.entries.find { it.code == obj.optString("lang") }
+                        ?: JarvisLanguage.ENGLISH,
+                    isError = obj.optBoolean("isError", false),
+                    timestamp = obj.optLong("timestamp", System.currentTimeMillis())
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveConversationHistory(messages: List<ChatMessage>) {
+        val arr = JSONArray()
+        messages.takeLast(60).forEach { msg ->
+            arr.put(JSONObject().apply {
+                put("id", msg.id)
+                put("text", msg.text)
+                put("isUser", msg.isUser)
+                put("lang", msg.language.code)
+                put("isError", msg.isError)
+                put("timestamp", msg.timestamp)
+            })
+        }
+        prefs.edit().putString("chat_history", arr.toString()).apply()
+    }
+
+    fun clearConversationHistory() {
+        prefs.edit().remove("chat_history").apply()
+    }
+
+    fun getBackendUrl(): String = prefs.getString("backend_url", "") ?: ""
+    fun setBackendUrl(url: String) = prefs.edit().putString("backend_url", url.trim()).apply()
+
+    fun getAuthToken(): String = prefs.getString("auth_token", "") ?: ""
+    fun setAuthToken(token: String) = prefs.edit().putString("auth_token", token.trim()).apply()
+
+    fun getVoiceSpeed(): Float = prefs.getFloat("voice_speed", 1.0f)
+    fun setVoiceSpeed(speed: Float) = prefs.edit().putFloat("voice_speed", speed.coerceIn(0.6f, 1.5f)).apply()
+
+    fun isVoiceEnabled(): Boolean = prefs.getBoolean("voice_enabled", true)
+    fun setVoiceEnabled(enabled: Boolean) = prefs.edit().putBoolean("voice_enabled", enabled).apply()
+
+    fun isCloudTtsEnabled(): Boolean = prefs.getBoolean("cloud_tts_enabled", true)
+    fun setCloudTtsEnabled(enabled: Boolean) = prefs.edit().putBoolean("cloud_tts_enabled", enabled).apply()
+}
+
+// ============================================================================
+// 3. SECURE BACKEND AI SERVICE LAYER (REAL LLM + NEURAL MALE TTS)
+// ============================================================================
+
+data class BrainResponse(
+    val replyText: String,
+    val suggestedMemory: String?,
+    val audioBase64Mp3: String?,
+    val isError: Boolean
+)
+
+class JarvisBackendClient {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    suspend fun queryAiBrain(
+        backendUrl: String,
+        authToken: String,
+        message: String,
+        language: JarvisLanguage,
+        history: List<ChatMessage>,
+        memories: List<String>,
+        requestCloudTts: Boolean,
+        voiceSpeed: Float
+    ): BrainResponse = withContext(Dispatchers.IO) {
+        val explicitMemory = extractExplicitMemory(message)
+
+        if (backendUrl.isBlank() || !backendUrl.startsWith("http")) {
+            val errorMsg = if (language == JarvisLanguage.DARI) {
+                "آدرس سرور امن هوش مصنوعی تنظیم نشده است. لطفاً در بخش تنظیمات (Settings) نشانی سرور J.A.R.V.I.S را وارد کنید."
+            } else {
+                "Secure AI backend URL is not configured. Please open Settings and enter your J.A.R.V.I.S backend endpoint."
+            }
+            return@withContext BrainResponse(errorMsg, explicitMemory, null, isError = true)
+        }
+
+        try {
+            val payload = JSONObject().apply {
+                put("message", message)
+                put("language", language.code)
+                put("requestNeuralTts", requestCloudTts)
+                put("voiceSpeed", voiceSpeed)
+                put("userMemories", JSONArray(memories))
+
+                val historyArray = JSONArray()
+                history.filter { !it.isError }.takeLast(14).forEach { msg ->
+                    historyArray.put(JSONObject().apply {
+                        put("role", if (msg.isUser) "user" else "assistant")
+                        put("content", msg.text)
+                    })
+                }
+                put("history", historyArray)
+            }
+
+            val reqBuilder = Request.Builder()
+                .url(backendUrl)
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+
+            if (authToken.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $authToken")
+            }
+
+            client.newCall(reqBuilder.build()).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val detail = try {
+                        JSONObject(rawBody).optString("detail", "HTTP ${response.code}")
+                    } catch (_: Exception) {
+                        "HTTP ${response.code}"
+                    }
+                    val errText = if (language == JarvisLanguage.DARI) {
+                        "خطا در دریافت پاسخ از سرور هوش مصنوعی ($detail)."
+                    } else {
+                        "AI backend request failed ($detail)."
+                    }
+                    return@withContext BrainResponse(errText, explicitMemory, null, isError = true)
+                }
+
+                val json = JSONObject(rawBody)
+                val reply = json.optString("reply").trim()
+                if (reply.isBlank()) {
+                    throw IllegalStateException("Empty reply field from backend")
+                }
+
+                val suggestedMem = json.optString("suggestedMemoryToSave")
+                    .takeIf { it.isNotBlank() && it != "null" } ?: explicitMemory
+                val audioB64 = json.optString("audioBase64")
+                    .takeIf { it.isNotBlank() && it != "null" }
+
+                BrainResponse(
+                    replyText = reply,
+                    suggestedMemory = suggestedMem,
+                    audioBase64Mp3 = audioB64,
+                    isError = false
+                )
+            }
+        } catch (_: UnknownHostException) {
+            val err = if (language == JarvisLanguage.DARI) {
+                "اتصال به اینترنت برقرار نیست یا آدرس سرور یافت نشد. لطفاً اتصال شبکه را بررسی کنید."
+            } else {
+                "No internet connection or unreachable host. Please check your network connection."
+            }
+            BrainResponse(err, explicitMemory, null, isError = true)
+        } catch (_: SocketTimeoutException) {
+            val err = if (language == JarvisLanguage.DARI) {
+                "زمان پاسخ‌گویی سرور به پایان رسید (Timeout). لطفاً دوباره تلاش کنید."
+            } else {
+                "The AI backend timed out while processing your request. Please try again."
+            }
+            BrainResponse(err, explicitMemory, null, isError = true)
+        } catch (e: Exception) {
+            val err = if (language == JarvisLanguage.DARI) {
+                "خطای ارتباطی: ${e.localizedMessage ?: "خطای ناشناخته"}"
+            } else {
+                "Communication error: ${e.localizedMessage ?: "Unknown error"}"
+            }
+            BrainResponse(err, explicitMemory, null, isError = true)
+        }
+    }
+
+    private fun extractExplicitMemory(input: String): String? {
+        val lower = input.lowercase().trim()
+        return when {
+            lower.startsWith("remember that ") -> input.substring(14).trim()
+            lower.startsWith("remember ") -> input.substring(9).trim()
+            input.startsWith("به خاطر بسپار که ") -> input.removePrefix("به خاطر بسپار که ").trim()
+            input.startsWith("به خاطر بسپار ") -> input.removePrefix("به خاطر بسپار ").trim()
+            input.startsWith("یادداشت کن ") -> input.removePrefix("یادداشت کن ").trim()
+            else -> null
+        }
+    }
+}
+
+// ============================================================================
+// 4. VOICE RECOGNITION & NATURAL MALE VOICE ENGINE
+// ============================================================================
+
+class JarvisVoiceEngine(
+    private val context: Context,
+    private val onRmsChanged: (Float) -> Unit,
+    private val onPartialSpeech: (String) -> Unit,
+    private val onFinalSpeech: (String) -> Unit,
+    private val onWakeWordTriggered: () -> Unit,
+    private val onRecognitionError: (String?) -> Unit,
+    private val onListeningChanged: (Boolean) -> Unit,
+    private val onSpeakingChanged: (Boolean) -> Unit
+) {
+    private var recognizer: SpeechRecognizer? = null
+    private var nativeTts: TextToSpeech? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var ttsReady = false
+    private var isWakeMode = false
+    private var activeLang = JarvisLanguage.AUTO
+    private var currentSpeed = 1.0f
+
+    init {
+        if (SpeechRecognizer.isRecognitionAvailable(context)) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(context).apply {
+                setRecognitionListener(createRecognitionListener())
+            }
+        }
+
+        nativeTts = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true
+                nativeTts?.setPitch(0.84f)
+                nativeTts?.setSpeechRate(currentSpeed)
+                nativeTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = onSpeakingChanged(true)
+                    override fun onDone(utteranceId: String?) = onSpeakingChanged(false)
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) = onSpeakingChanged(false)
+                })
+            }
+        }
+    }
+
+    fun setSpeechSpeed(speed: Float) {
+        currentSpeed = speed.coerceIn(0.6f, 1.5f)
+        nativeTts?.setSpeechRate(currentSpeed)
+    }
+
+    fun startListening(language: JarvisLanguage, wakeWordOnly: Boolean) {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            onRecognitionError("Speech recognition service is unavailable on this device.")
+            return
+        }
+
+        activeLang = language
+        isWakeMode = wakeWordOnly
+        onRecognitionError(null)
+
+        val primaryLocale = when (language) {
+            JarvisLanguage.DARI -> "fa-AF"
+            JarvisLanguage.ENGLISH -> "en-US"
+            JarvisLanguage.AUTO -> "fa-IR"
+        }
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, primaryLocale)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, primaryLocale)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+        }
+
+        try {
+            stopSpeaking()
+            recognizer?.startListening(intent)
+            onListeningChanged(true)
+        } catch (e: Exception) {
+            onListeningChanged(false)
+            onRecognitionError("Microphone initialization failed: ${e.localizedMessage}")
+        }
+    }
+
+    fun stopListening() {
+        isWakeMode = false
+        try {
+            recognizer?.stopListening()
+        } catch (_: Exception) {
+        }
+        onListeningChanged(false)
+        onRmsChanged(0f)
+    }
+
+    fun speakResponse(text: String, language: JarvisLanguage, neuralAudioBase64: String?) {
+        stopSpeaking()
+        if (!neuralAudioBase64.isNullOrBlank()) {
+            val played = playNeuralMp3(neuralAudioBase64)
+            if (played) return
+        }
+        speakWithNativeMaleTts(text, language)
+    }
+
+    private fun playNeuralMp3(base64Audio: String): Boolean {
+        return try {
+            val bytes = Base64.decode(base64Audio, Base64.DEFAULT)
+            val tempFile = File(context.cacheDir, "jarvis_voice_${System.currentTimeMillis()}.mp3")
+            FileOutputStream(tempFile).use { it.write(bytes) }
+
+            mediaPlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .build()
+                )
+                setDataSource(tempFile.absolutePath)
+                setOnPreparedListener { mp ->
+                    onSpeakingChanged(true)
+                    mp.start()
+                }
+                setOnCompletionListener { mp ->
+                    onSpeakingChanged(false)
+                    mp.release()
+                    tempFile.delete()
+                }
+                setOnErrorListener { mp, _, _ ->
+                    onSpeakingChanged(false)
+                    mp.release()
+                    tempFile.delete()
+                    true
+                }
+                prepareAsync()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun speakWithNativeMaleTts(text: String, language: JarvisLanguage) {
+        if (!ttsReady || text.isBlank()) return
+
+        val targetLocale = if (language == JarvisLanguage.DARI) Locale("fa", "IR") else Locale.UK
+        val langResult = nativeTts?.setLanguage(targetLocale)
+        if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+            if (language == JarvisLanguage.DARI) {
+                onRecognitionError("Dari TTS voice pack not installed locally. Enable Cloud Neural Voice in Settings.")
+                return
+            }
+        }
+
+        nativeTts?.voices?.filter { it.locale.language == targetLocale.language }
+            ?.firstOrNull { voice ->
+                voice.name.contains("male", ignoreCase = true) ||
+                        voice.name.contains("-m-", ignoreCase = true) ||
+                        voice.name.contains("rjs", ignoreCase = true)
+            }?.let { nativeTts?.voice = it }
+
+        nativeTts?.setPitch(0.84f)
+        nativeTts?.setSpeechRate(currentSpeed)
+
+        val cleanText = text
+            .replace(Regex("[*#_`~>]"), "")
+            .replace(Regex("\s+"), " ")
+            .trim()
+
+        nativeTts?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+    }
+
+    fun stopSpeaking() {
+        try {
+            mediaPlayer?.let {
+                if (it.isPlaying) it.stop()
+                it.release()
+            }
+        } catch (_: Exception) {
+        } finally {
+            mediaPlayer = null
+        }
+
+        try {
+            nativeTts?.stop()
+        } catch (_: Exception) {
+        }
+        onSpeakingChanged(false)
+    }
+
+    private fun createRecognitionListener() = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) = onRecognitionError(null)
+        override fun onBeginningOfSpeech() {}
+        override fun onRmsChanged(rmsdB: Float) = onRmsChanged(rmsdB.coerceIn(0f, 12f))
+        override fun onBufferReceived(buffer: ByteArray?) {}
+        override fun onEndOfSpeech() {
+            onListeningChanged(false)
+            onRmsChanged(0f)
+        }
+
+        override fun onError(error: Int) {
+            onListeningChanged(false)
+            onRmsChanged(0f)
+
+            if (isWakeMode && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                startListening(activeLang, wakeWordOnly = true)
+                return
+            }
+
+            val message = when (error) {
+                SpeechRecognizer.ERROR_AUDIO -> "Audio recording error. Check microphone hardware."
+                SpeechRecognizer.ERROR_CLIENT -> null
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+                SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+                    "Network error during speech recognition."
+                SpeechRecognizer.ERROR_NO_MATCH -> "Could not understand speech. Please speak clearly and try again."
+                SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech engine is busy. Please wait a moment."
+                SpeechRecognizer.ERROR_SERVER -> "Speech recognition server error."
+                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
+                else -> "Speech recognition error (code $error)."
+            }
+            if (message != null) {
+                onRecognitionError(message)
+            }
+        }
+
+        override fun onResults(results: Bundle?) {
+            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+            val bestText = matches.firstOrNull().orEmpty()
+
+            if (bestText.isBlank()) {
+                if (isWakeMode) startListening(activeLang, wakeWordOnly = true)
+                return
+            }
+
+            if (isWakeMode) {
+                if (containsWakePhrase(bestText)) {
+                    isWakeMode = false
+                    onWakeWordTriggered()
+                } else {
+                    startListening(activeLang, wakeWordOnly = true)
+                }
+            } else {
+                onFinalSpeech(bestText)
+            }
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull().orEmpty()
+            if (partial.isBlank()) return
+
+            if (isWakeMode && containsWakePhrase(partial)) {
+                isWakeMode = false
+                recognizer?.stopListening()
+                onWakeWordTriggered()
+            } else if (!isWakeMode) {
+                onPartialSpeech(partial)
+            }
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) {}
+    }
+
+    private fun containsWakePhrase(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.contains("jarvis") || text.contains("جارویس") || text.contains("جارويس")
+    }
+
+    fun destroy() {
+        stopSpeaking()
+        recognizer?.destroy()
+        nativeTts?.shutdown()
+    }
+}
+
+// ============================================================================
+// 5. PRESENTATION VIEWMODEL
+// ============================================================================
+
+class JarvisViewModel(context: Context) : ViewModel() {
+    private val storage = JarvisStorageRepository(context)
+    private val backendClient = JarvisBackendClient()
+
+    private val initialMessages = storage.loadConversationHistory().ifEmpty {
+        listOf(
+            ChatMessage(
+                text = "Good day. I am J.A.R.V.I.S. All bilingual voice and cognitive modules are standing by. How may I assist you?
+روز بخیر. من جارویس هستم. سیستم‌های صوتی و هوشمند به زبان‌های دری و انگلیسی آماده خدمت‌رسانی است.",
+                isUser = false,
+                language = JarvisLanguage.ENGLISH
+            )
+        )
+    }
+
+    private val _uiState = MutableStateFlow(
+        JarvisUiState(
+            messages = initialMessages,
+            memories = storage.loadMemories(),
+            backendUrl = storage.getBackendUrl(),
+            apiAuthToken = storage.getAuthToken(),
+            voiceEnabled = storage.isVoiceEnabled(),
+            useNeuralCloudTts = storage.isCloudTtsEnabled(),
+            voiceSpeed = storage.getVoiceSpeed()
+        )
+    )
+    val uiState: StateFlow<JarvisUiState> = _uiState.asStateFlow()
+
+    val voiceEngine = JarvisVoiceEngine(
+        context = context,
+        onRmsChanged = { rms -> _uiState.update { it.copy(audioRmsDb = rms) } },
+        onPartialSpeech = { partial -> _uiState.update { it.copy(partialSpeechText = partial) } },
+        onFinalSpeech = { finalText ->
+            _uiState.update { it.copy(partialSpeechText = "", isListening = false) }
+            sendMessage(finalText)
+        },
+        onWakeWordTriggered = {
+            _uiState.update { it.copy(statusText = "WAKE PHRASE RECOGNIZED") }
+            startActiveListening()
+        },
+        onRecognitionError = { err ->
+            _uiState.update { it.copy(speechErrorBanner = err) }
+        },
+        onListeningChanged = { listening ->
+            _uiState.update {
+                it.copy(
+                    isListening = listening,
+                    statusText = when {
+                        listening && it.isWakeWordActive -> "STANDBY: 'HEY JARVIS'..."
+                        listening -> "RECEIVING AUDIO..."
+                        else -> "SYSTEM ONLINE"
+                    }
+                )
+            }
+        },
+        onSpeakingChanged = { speaking ->
+            _uiState.update {
+                it.copy(
+                    isSpeaking = speaking,
+                    statusText = if (speaking) "VOCALIZING..." else "SYSTEM ONLINE"
+                )
+            }
+            if (!speaking && _uiState.value.isWakeWordActive) {
+                voiceEngine.startListening(_uiState.value.selectedLanguage, wakeWordOnly = true)
+            }
+        }
+    ).apply {
+        setSpeechSpeed(storage.getVoiceSpeed())
+    }
+
+    fun startActiveListening() {
+        _uiState.update { it.copy(isWakeWordActive = false, speechErrorBanner = null) }
+        voiceEngine.startListening(_uiState.value.selectedLanguage, wakeWordOnly = false)
+    }
+
+    fun toggleWakeWordMode() {
+        val enable = !_uiState.value.isWakeWordActive
+        _uiState.update { it.copy(isWakeWordActive = enable, speechErrorBanner = null) }
+        if (enable) {
+            voiceEngine.startListening(_uiState.value.selectedLanguage, wakeWordOnly = true)
+        } else {
+            voiceEngine.stopListening()
+        }
+    }
+
+    fun stopSpeakingOnly() {
+        voiceEngine.stopSpeaking()
+    }
+
+    fun stopAllVoiceActivity() {
+        _uiState.update { it.copy(isWakeWordActive = false, partialSpeechText = "") }
+        voiceEngine.stopListening()
+        voiceEngine.stopSpeaking()
+    }
+
+    fun sendMessage(rawText: String) {
+        val text = rawText.trim()
+        if (text.isBlank()) return
+
+        val detectedLang = when (_uiState.value.selectedLanguage) {
+            JarvisLanguage.AUTO -> LanguageDetector.detect(text)
+            else -> _uiState.value.selectedLanguage
+        }
+
+        val userMsg = ChatMessage(text = text, isUser = true, language = detectedLang)
+        val updatedWithUser = _uiState.value.messages + userMsg
+        storage.saveConversationHistory(updatedWithUser)
+
+        _uiState.update {
+            it.copy(
+                messages = updatedWithUser,
+                isThinking = true,
+                speechErrorBanner = null,
+                statusText = "ANALYZING REQUEST..."
+            )
+        }
+
+        viewModelScope.launch {
+            val result = backendClient.queryAiBrain(
+                backendUrl = _uiState.value.backendUrl,
+                authToken = _uiState.value.apiAuthToken,
+                message = text,
+                language = detectedLang,
+                history = updatedWithUser,
+                memories = _uiState.value.memories,
+                requestCloudTts = _uiState.value.voiceEnabled && _uiState.value.useNeuralCloudTts,
+                voiceSpeed = _uiState.value.voiceSpeed
+            )
+
+            val aiMsg = ChatMessage(
+                text = result.replyText,
+                isUser = false,
+                language = detectedLang,
+                isError = result.isError
+            )
+            val finalMessages = _uiState.value.messages + aiMsg
+            storage.saveConversationHistory(finalMessages)
+
+            _uiState.update {
+                it.copy(
+                    messages = finalMessages,
+                    isThinking = false,
+                    pendingMemorySuggestion = result.suggestedMemory,
+                    statusText = if (result.isError) "CONNECTION ALERT" else "SYSTEM ONLINE"
+                )
+            }
+
+            if (_uiState.value.voiceEnabled && !result.isError) {
+                voiceEngine.speakResponse(result.replyText, detectedLang, result.audioBase64Mp3)
+            }
+        }
+    }
+
+    fun clearHistory() {
+        storage.clearConversationHistory()
+        val resetMsg = ChatMessage(
+            text = "Conversation log purged. Standing by for new directives, Sir.
+تاریخچه گفتگو پاک شد. آماده دریافت دستور جدید هستم.",
+            isUser = false,
+            language = JarvisLanguage.ENGLISH
+        )
+        storage.saveConversationHistory(listOf(resetMsg))
+        _uiState.update { it.copy(messages = listOf(resetMsg)) }
+    }
+
+    fun approveSuggestedMemory() {
+        val fact = _uiState.value.pendingMemorySuggestion ?: return
+        storage.saveMemory(fact)
+        _uiState.update {
+            it.copy(memories = storage.loadMemories(), pendingMemorySuggestion = null)
+        }
+    }
+
+    fun dismissSuggestedMemory() = _uiState.update { it.copy(pendingMemorySuggestion = null) }
+
+    fun addManualMemory(fact: String) {
+        storage.saveMemory(fact)
+        _uiState.update { it.copy(memories = storage.loadMemories()) }
+    }
+
+    fun deleteMemory(fact: String) {
+        storage.deleteMemory(fact)
+        _uiState.update { it.copy(memories = storage.loadMemories()) }
+    }
+
+    fun setLanguage(lang: JarvisLanguage) = _uiState.update { it.copy(selectedLanguage = lang) }
+
+    fun saveSettings(url: String, token: String, voiceEnabled: Boolean, cloudTts: Boolean, speed: Float) {
+        storage.setBackendUrl(url)
+        storage.setAuthToken(token)
+        storage.setVoiceEnabled(voiceEnabled)
+        storage.setCloudTtsEnabled(cloudTts)
+        storage.setVoiceSpeed(speed)
+        voiceEngine.setSpeechSpeed(speed)
+        if (!voiceEnabled) voiceEngine.stopSpeaking()
+
+        _uiState.update {
+            it.copy(
+                backendUrl = url.trim(),
+                apiAuthToken = token.trim(),
+                voiceEnabled = voiceEnabled,
+                useNeuralCloudTts = cloudTts,
+                voiceSpeed = speed
+            )
+        }
+    }
+
+    fun setShowMemoryDialog(show: Boolean) = _uiState.update { it.copy(showMemoryDialog = show) }
+    fun setShowSettingsDialog(show: Boolean) = _uiState.update { it.copy(showSettingsDialog = show) }
+
+    override fun onCleared() {
+        super.onCleared()
+        voiceEngine.destroy()
+    }
+}
+
+// ============================================================================
+// 6. HOLOGRAPHIC USER INTERFACE (JETPACK COMPOSE)
+// ============================================================================
 
 val HoloBg = Color(0xFF040914)
 val HoloPanel = Color(0xFF0B162C)
